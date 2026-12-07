@@ -301,14 +301,15 @@ end
 
 # There are no show endpoints, so the cards are found in the index of each kind,
 # canvas by canvas. A card's relations[] list every canvas it is on, so the search
-# stops after the first canvas where all ids have turned up.
-def find_cards(ids, canvas_ids)
+# stops after the first canvas where all ids have turned up. Each kind has its own
+# ids, so without --kind one id can match cards of several kinds; all are reported.
+def find_cards(ids, canvas_ids, kinds)
   found = {}
   canvas_ids.each do |canvas_id|
-    DELETABLE_KINDS.each do |kind, config|
-      get_all("#{config[:path]}.json?canvas_id=#{canvas_id}").each do |card|
+    kinds.each do |kind|
+      get_all("#{DELETABLE_KINDS.fetch(kind)[:path]}.json?canvas_id=#{canvas_id}").each do |card|
         next unless ids.include?(card["id"].to_s)
-        found[[kind, card["id"].to_s]] ||= card
+        found[[kind, card["id"].to_s]] ||= {card: card, canvas_id: canvas_id}
       end
     end
     break if ids.all? { |id| found.keys.any? { |(_, found_id)| found_id == id } }
@@ -317,9 +318,10 @@ def find_cards(ids, canvas_ids)
 end
 
 # Today the API has no DELETE route for cards and answers an HTML 404; once it
-# has one it always answers 405 delete_not_supported. Anything else is reported as is.
+# has one it always answers 405 delete_not_supported, for every token. This goes
+# around request() so an auth error cannot abort the command before it prints the links.
 def server_refusal(kind, id)
-  res = delete("#{DELETABLE_KINDS.fetch(kind)[:path]}/#{id}.json")
+  res = http_request(Net::HTTP::Delete, "#{DELETABLE_KINDS.fetch(kind)[:path]}/#{id}.json")
   body = (begin
     JSON.parse(res.body.to_s)
   rescue JSON::ParserError
@@ -328,7 +330,7 @@ def server_refusal(kind, id)
   return {status: :refused, body: body} if res.code.to_i == 405 && body.is_a?(Hash) && body["error"] == "delete_not_supported"
   return {status: :deleted} if res.is_a?(Net::HTTPSuccess)
   {status: :unknown}
-rescue SystemCallError, IOError, Net::OpenTimeout, Net::ReadTimeout
+rescue StandardError
   {status: :unknown}
 end
 
@@ -341,12 +343,12 @@ def link_lines(links)
   end
 end
 
-def delete_request(ids, canvas_id)
+def delete_request(ids, canvas_id, kinds)
   canvases = get_all("ogsm_canvases.json")
   names = canvases.to_h { |c| [c["id"].to_s, canvas_name(c)] }
   canvas_ids = canvas_id ? [canvas_id] : canvases.map { |c| c["id"].to_s }
 
-  found = find_cards(ids, canvas_ids)
+  found = find_cards(ids, canvas_ids, kinds)
   locale = message_locale
   texts = DELETE_MESSAGES.fetch(locale)
 
@@ -355,9 +357,14 @@ def delete_request(ids, canvas_id)
   server_messages = []
   lines = []
 
-  found.each do |(kind, id), card|
+  # Report in the order the ids were given.
+  matches = ids.flat_map { |id| found.select { |(_, found_id), _| found_id == id }.to_a }
+  matches.each do |(kind, id), match|
+    card = match[:card]
     relations = Array(card["relations"])
     relations = relations.select { |r| r["ogsm_canvas_id"].to_s == canvas_id } if canvas_id
+    # Without a matching relation there is no link, but the card is still reported.
+    relations = [{"ogsm_canvas_id" => match[:canvas_id].to_i}] if relations.empty?
     kind_label = (locale == "nl") ? DELETABLE_KINDS.fetch(kind)[:nl] : kind
 
     refusal = server_refusal(kind, id)
@@ -376,10 +383,10 @@ def delete_request(ids, canvas_id)
 
     relations.each do |relation|
       canvas = {id: relation["ogsm_canvas_id"], name: names[relation["ogsm_canvas_id"].to_s]}
-      url = relation_url(relation["id"])
+      url = relation["id"] && relation_url(relation["id"])
       not_deleted << {id: id.to_i, kind: kind, title: card["title"], canvas: canvas, url: url}
       where = (canvas_id || canvas[:name].nil?) ? "" : " #{format(texts[:on_canvas], canvas[:name])}"
-      lines << "- #{card["title"]} (#{kind_label})#{where}: #{url}"
+      lines << "- #{card["title"]} (#{kind_label})#{where}#{url ? ": #{url}" : ""}"
     end
   end
 
@@ -544,18 +551,26 @@ when "comment-update"
   puts JSON.generate(comment)
 
 when "delete"
+  usage = "Usage: ogsm delete ID [ID...] [--canvas-id ID] [--kind #{DELETABLE_KINDS.keys.join("|")}]"
   canvas_id = nil
-  OptionParser.new do |o|
-    o.on("--canvas-id ID") { |v| canvas_id = v }
-  end.parse!(ARGV)
+  kinds = DELETABLE_KINDS.keys
+  begin
+    OptionParser.new do |o|
+      o.on("--canvas-id ID") { |v| canvas_id = v }
+      o.on("--kind KIND", DELETABLE_KINDS.keys) { |v| kinds = [v] }
+    end.parse!(ARGV)
+  rescue OptionParser::ParseError => e
+    abort "#{e.message}\n#{usage}"
+  end
 
-  ids = ARGV.dup
-  abort "Usage: ogsm delete ID [ID...] [--canvas-id ID]" if ids.empty?
-  bad = ids.reject { |id| id.match?(/\A\d+\z/) }
+  abort usage if ARGV.empty?
+  bad = ARGV.reject { |id| id.match?(/\A\d+\z/) }
   abort "Not a card id: #{bad.join(", ")}" unless bad.empty?
   abort "Not a canvas id: #{canvas_id}" if canvas_id && !canvas_id.match?(/\A\d+\z/)
+  ids = ARGV.map { |id| id.to_i.to_s }.uniq
+  canvas_id = canvas_id&.to_i&.to_s
 
-  result = delete_request(ids.uniq, canvas_id)
+  result = delete_request(ids, canvas_id, kinds)
   puts JSON.generate(result)
   # Exit 3 whenever something was not deleted, so scripts and agents notice.
   exit((result[:not_deleted].empty? && !result[:not_found]) ? 0 : DELETE_EXIT_CODE)
@@ -591,7 +606,7 @@ else
       comment-create ACTION_ID (--content CONTENT | --content-file PATH)
       comment-update ACTION_ID COMMENT_ID (--content CONTENT | --content-file PATH)
       comment-delete ACTION_ID COMMENT_ID
-      delete ID [ID...] [--canvas-id ID]
+      delete ID [ID...] [--canvas-id ID] [--kind KIND]
       objective-create --canvas-id ID --title TITLE [card options]
       objective-update OBJECTIVE_ID [--title TITLE] [card options]
       goal-create --canvas-id ID --title TITLE [--parent-id GOAL_ID] [card options] [measure options]
@@ -616,7 +631,8 @@ else
 
     delete never deletes a card (objective, goal, strategy, indicator or action): cards cannot be deleted
     through the API. It prints a link per card and OGSM, so the user can delete the card by hand in
-    OGSM.online, and exits with code 3. With --canvas-id it links only to that OGSM. The message is in
+    OGSM.online, and exits with code 3. With --canvas-id it links only to that OGSM. Each kind has its own
+    ids; --kind (objective, goal, strategy, indicator or action) limits the search to one. The message is in
     Dutch when OGSM_LOCALE (or else LC_ALL, LC_MESSAGES or LANG) starts with "nl", and English otherwise.
 
     --description-file and --content-file read the text from a file, or from stdin when PATH is "-".

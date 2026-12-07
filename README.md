@@ -58,7 +58,7 @@ ogsm comments ACTION_ID
 ogsm comment-create ACTION_ID (--content CONTENT | --content-file PATH)
 ogsm comment-update ACTION_ID COMMENT_ID (--content CONTENT | --content-file PATH)
 ogsm comment-delete ACTION_ID COMMENT_ID
-ogsm delete ID [ID...] [--canvas-id ID]
+ogsm delete ID [ID...] [--canvas-id ID] [--kind KIND]
 ogsm objective-create --canvas-id ID --title TITLE [card options]
 ogsm objective-update OBJECTIVE_ID [--title TITLE] [card options]
 ogsm goal-create --canvas-id ID --title TITLE [--parent-id GOAL_ID] [card options] [measure options]
@@ -96,7 +96,7 @@ OGSM.online, where you delete it yourself (it then goes to *Deleted items*).
 It exits with code 3, so scripts and agents notice.
 
 ```bash
-ogsm delete 1201 1202 --canvas-id 1
+ogsm delete 1201 1202 --canvas-id 1 --kind goal
 ```
 
 ```json
@@ -109,7 +109,10 @@ ogsm delete 1201 1202 --canvas-id 1
 ```
 
 With `--canvas-id` it links only to that OGSM. Without it, a card on several
-OGSMs gets one link per OGSM, with the OGSM's name. Ids that are not found
+OGSMs gets one link per OGSM, with the OGSM's name. Each kind has its own
+ids, so the same number can be an objective and an action; `--kind`
+(`objective`, `goal`, `strategy`, `indicator` or `action`) limits the search
+to one kind, and without it every match is listed. Ids that are not found
 (on that OGSM) are listed under `not_found`. The `message` is ready to show
 to the user: in Dutch when `OGSM_LOCALE` (or else `LC_ALL`, `LC_MESSAGES` or
 `LANG`) starts with `nl`, in English otherwise. When the API itself refuses
