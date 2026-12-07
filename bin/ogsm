@@ -256,6 +256,151 @@ def card_body(opts)
   body
 end
 
+# --- Delete requests --------------------------------------------------------
+
+# Cards are never deleted through the API. `ogsm delete` looks the cards up and
+# reports a link per card so the user can delete it by hand in OGSM.online.
+DELETE_EXIT_CODE = 3
+
+DELETABLE_KINDS = {
+  "objective" => {path: "objectives", nl: "ambitie"},
+  "goal" => {path: "goals", nl: "doelstelling"},
+  "strategy" => {path: "strategies", nl: "strategie"},
+  "indicator" => {path: "indicators", nl: "indicator"},
+  "action" => {path: "actions", nl: "actie"}
+}.freeze
+
+DELETE_MESSAGES = {
+  "nl" => {
+    intro: "Ik heb deze onderdelen niet verwijderd: verwijderen kan niet via de koppeling. " \
+      "Verwijder ze zelf in OGSM.online via de link (ze komen dan in Verwijderde items):",
+    not_found: "Deze onderdelen heb ik niet gevonden",
+    on_canvas: "op OGSM %s"
+  },
+  "en" => {
+    intro: "I did not delete these items: deleting isn't possible through the connector. " \
+      "Delete them yourself in OGSM.online using the links (they'll go to Deleted items):",
+    not_found: "I could not find these items",
+    on_canvas: "on OGSM %s"
+  }
+}.freeze
+
+# The v3 API does not tell the tenant's locale, so OGSM_LOCALE wins and the system locale is the fallback.
+def message_locale
+  value = [ENV["OGSM_LOCALE"], ENV["LC_ALL"], ENV["LC_MESSAGES"], ENV["LANG"]].find { |v| v && !v.empty? }
+  value.to_s.downcase.start_with?("nl") ? "nl" : "en"
+end
+
+def relation_url(relation_id)
+  "#{URI_OBJECT}/ogsm/relations/#{relation_id}"
+end
+
+def canvas_name(canvas)
+  canvas["name"] || canvas["title"]
+end
+
+# There are no show endpoints, so the cards are found in the index of each kind,
+# canvas by canvas. A card's relations[] list every canvas it is on, so the search
+# stops after the first canvas where all ids have turned up.
+def find_cards(ids, canvas_ids)
+  found = {}
+  canvas_ids.each do |canvas_id|
+    DELETABLE_KINDS.each do |kind, config|
+      get_all("#{config[:path]}.json?canvas_id=#{canvas_id}").each do |card|
+        next unless ids.include?(card["id"].to_s)
+        found[[kind, card["id"].to_s]] ||= card
+      end
+    end
+    break if ids.all? { |id| found.keys.any? { |(_, found_id)| found_id == id } }
+  end
+  found
+end
+
+# Today the API has no DELETE route for cards and answers an HTML 404; once it
+# has one it always answers 405 delete_not_supported. Anything else is reported as is.
+def server_refusal(kind, id)
+  res = delete("#{DELETABLE_KINDS.fetch(kind)[:path]}/#{id}.json")
+  body = (begin
+    JSON.parse(res.body.to_s)
+  rescue JSON::ParserError
+    nil
+  end)
+  return {status: :refused, body: body} if res.code.to_i == 405 && body.is_a?(Hash) && body["error"] == "delete_not_supported"
+  return {status: :deleted} if res.is_a?(Net::HTTPSuccess)
+  {status: :unknown}
+rescue SystemCallError, IOError, Net::OpenTimeout, Net::ReadTimeout
+  {status: :unknown}
+end
+
+def link_lines(links)
+  Array(links).filter_map do |link|
+    next "- #{link}" if link.is_a?(String)
+    next unless link.is_a?(Hash) && link["url"]
+    label = link["canvas_name"] || link["canvas"]&.then { |c| c.is_a?(Hash) ? canvas_name(c) : c } || link["title"]
+    label ? "- #{label}: #{link["url"]}" : "- #{link["url"]}"
+  end
+end
+
+def delete_request(ids, canvas_id)
+  canvases = get_all("ogsm_canvases.json")
+  names = canvases.to_h { |c| [c["id"].to_s, canvas_name(c)] }
+  canvas_ids = canvas_id ? [canvas_id] : canvases.map { |c| c["id"].to_s }
+
+  found = find_cards(ids, canvas_ids)
+  locale = message_locale
+  texts = DELETE_MESSAGES.fetch(locale)
+
+  deleted = []
+  not_deleted = []
+  server_messages = []
+  lines = []
+
+  found.each do |(kind, id), card|
+    relations = Array(card["relations"])
+    relations = relations.select { |r| r["ogsm_canvas_id"].to_s == canvas_id } if canvas_id
+    kind_label = (locale == "nl") ? DELETABLE_KINDS.fetch(kind)[:nl] : kind
+
+    refusal = server_refusal(kind, id)
+    if refusal[:status] == :deleted
+      deleted << {id: id.to_i, kind: kind, title: card["title"]}
+      next
+    end
+    if refusal[:status] == :refused
+      body = refusal[:body]
+      server_messages << {
+        id: body["id"] || id.to_i, title: body["title"],
+        message: body["message_#{locale}"] || body["message_en"] || body["message_nl"],
+        links: body["links"]
+      }
+    end
+
+    relations.each do |relation|
+      canvas = {id: relation["ogsm_canvas_id"], name: names[relation["ogsm_canvas_id"].to_s]}
+      url = relation_url(relation["id"])
+      not_deleted << {id: id.to_i, kind: kind, title: card["title"], canvas: canvas, url: url}
+      where = (canvas_id || canvas[:name].nil?) ? "" : " #{format(texts[:on_canvas], canvas[:name])}"
+      lines << "- #{card["title"]} (#{kind_label})#{where}: #{url}"
+    end
+  end
+
+  missing = ids.reject { |id| found.keys.any? { |(_, found_id)| found_id == id } }
+
+  parts = []
+  parts << ([texts[:intro]] + lines).join("\n") unless lines.empty?
+  server_messages.each do |server|
+    parts << ([server[:message]].compact + link_lines(server[:links])).join("\n")
+  end
+  unless missing.empty?
+    scope = canvas_id ? " #{format(texts[:on_canvas], names[canvas_id] || canvas_id)}" : ""
+    parts << "#{texts[:not_found]}#{scope}: #{missing.join(", ")}"
+  end
+
+  result = {deleted: deleted, not_deleted: not_deleted, message: parts.join("\n\n")}
+  result[:not_found] = missing.map(&:to_i) unless missing.empty?
+  result[:server_messages] = server_messages unless server_messages.empty?
+  result
+end
+
 # --- Commands -------------------------------------------------------------
 
 command = ARGV.shift
@@ -398,6 +543,23 @@ when "comment-update"
   comment = ok!(patch("actions/#{action_id}/comments/#{comment_id}.json", {comment: {content: opts[:content]}}))
   puts JSON.generate(comment)
 
+when "delete"
+  canvas_id = nil
+  OptionParser.new do |o|
+    o.on("--canvas-id ID") { |v| canvas_id = v }
+  end.parse!(ARGV)
+
+  ids = ARGV.dup
+  abort "Usage: ogsm delete ID [ID...] [--canvas-id ID]" if ids.empty?
+  bad = ids.reject { |id| id.match?(/\A\d+\z/) }
+  abort "Not a card id: #{bad.join(", ")}" unless bad.empty?
+  abort "Not a canvas id: #{canvas_id}" if canvas_id && !canvas_id.match?(/\A\d+\z/)
+
+  result = delete_request(ids.uniq, canvas_id)
+  puts JSON.generate(result)
+  # Exit 3 whenever something was not deleted, so scripts and agents notice.
+  exit((result[:not_deleted].empty? && !result[:not_found]) ? 0 : DELETE_EXIT_CODE)
+
 when "comment-delete"
   action_id = ARGV.shift or abort "Usage: ogsm comment-delete ACTION_ID COMMENT_ID"
   comment_id = ARGV.shift or abort "Usage: ogsm comment-delete ACTION_ID COMMENT_ID"
@@ -429,6 +591,7 @@ else
       comment-create ACTION_ID (--content CONTENT | --content-file PATH)
       comment-update ACTION_ID COMMENT_ID (--content CONTENT | --content-file PATH)
       comment-delete ACTION_ID COMMENT_ID
+      delete ID [ID...] [--canvas-id ID]
       objective-create --canvas-id ID --title TITLE [card options]
       objective-update OBJECTIVE_ID [--title TITLE] [card options]
       goal-create --canvas-id ID --title TITLE [--parent-id GOAL_ID] [card options] [measure options]
@@ -450,6 +613,11 @@ else
     median, none, sum_per_quarter, average_per_quarter, sum_per_year or average_per_year; --chart-type is
     one of individual, quarter_average, quarter_sum, year_average or year_sum. A card cannot be moved to
     another parent through update.
+
+    delete never deletes a card (objective, goal, strategy, indicator or action): cards cannot be deleted
+    through the API. It prints a link per card and OGSM, so the user can delete the card by hand in
+    OGSM.online, and exits with code 3. With --canvas-id it links only to that OGSM. The message is in
+    Dutch when OGSM_LOCALE (or else LC_ALL, LC_MESSAGES or LANG) starts with "nl", and English otherwise.
 
     --description-file and --content-file read the text from a file, or from stdin when PATH is "-".
     Descriptions and comments are HTML; an <img> with a base64 data URI as its src is stored as an
