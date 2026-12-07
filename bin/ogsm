@@ -287,8 +287,11 @@ DELETE_MESSAGES = {
 }.freeze
 
 # The v3 API does not tell the tenant's locale, so OGSM_LOCALE wins and the system locale is the fallback.
+# The C and POSIX locales that agents often run under say nothing about the language, so they are skipped.
 def message_locale
-  value = [ENV["OGSM_LOCALE"], ENV["LC_ALL"], ENV["LC_MESSAGES"], ENV["LANG"]].find { |v| v && !v.empty? }
+  value = [ENV["OGSM_LOCALE"], ENV["LC_ALL"], ENV["LC_MESSAGES"], ENV["LANG"]].find do |v|
+    v && !v.empty? && !v.match?(/\A(C|POSIX)([.@]|\z)/)
+  end
   value.to_s.downcase.start_with?("nl") ? "nl" : "en"
 end
 
@@ -301,21 +304,44 @@ def canvas_name(canvas)
 end
 
 # There are no show endpoints, so the cards are found in the index of each kind,
-# canvas by canvas. A card's relations[] list every canvas it is on, so the search
-# stops after the first canvas where all ids have turned up. Each kind has its own
-# ids, so without --kind one id can match cards of several kinds; all are reported.
+# canvas by canvas. Each kind has its own ids, so without --kind one id can match
+# cards of several kinds, and every canvas is searched so that all are reported.
+# With --kind, a card's relations[] list every canvas it is on, so the search stops
+# after the first canvas where all ids have turned up.
 def find_cards(ids, canvas_ids, kinds)
   found = {}
   canvas_ids.each do |canvas_id|
     kinds.each do |kind|
-      get_all("#{DELETABLE_KINDS.fetch(kind)[:path]}.json?canvas_id=#{canvas_id}").each do |card|
+      index_records("#{DELETABLE_KINDS.fetch(kind)[:path]}.json?canvas_id=#{canvas_id}").each do |card|
         next unless ids.include?(card["id"].to_s)
         found[[kind, card["id"].to_s]] ||= {card: card, canvas_id: canvas_id}
       end
     end
-    break if ids.all? { |id| found.keys.any? { |(_, found_id)| found_id == id } }
+    break if kinds.size == 1 && ids.all? { |id| found.key?([kinds.first, id]) }
   end
   found
+end
+
+# Like get_all, but an index that fails (a canvas the token cannot read, for example)
+# is skipped with a warning, so the cards found elsewhere are still reported.
+def index_records(path)
+  separator = path.include?("?") ? "&" : "?"
+  records = []
+  page = 1
+  while page
+    res = get("#{path}#{separator}page=#{page}")
+    unless res.is_a?(Net::HTTPSuccess)
+      warn "Skipped #{path}: error #{res.code}"
+      return records
+    end
+    body = JSON.parse(res.body)
+    records.concat(Array(body["data"]))
+    page = body.dig("meta", "next_page")
+  end
+  records
+rescue JSON::ParserError
+  warn "Skipped #{path}: the answer is not JSON"
+  records
 end
 
 def delete_request(ids, canvas_id, kinds)
@@ -359,8 +385,9 @@ def delete_request(ids, canvas_id, kinds)
   end
 
   # Nothing is ever deleted: no DELETE request is sent.
-  result = {deleted: [], not_deleted: not_deleted, message: parts.join("\n\n")}
+  result = {deleted: [], not_deleted: not_deleted}
   result[:not_found] = missing.map(&:to_i) unless missing.empty?
+  result[:message] = parts.join("\n\n")
   result
 end
 
@@ -586,10 +613,11 @@ else
     another parent through update.
 
     delete never deletes a card (objective, goal, strategy, indicator or action): cards cannot be deleted
-    through the API, and no delete request is sent. It prints a link per card and OGSM, so the user can delete the card by hand in
-    OGSM.online, and exits with code 3. With --canvas-id it links only to that OGSM. Each kind has its own
-    ids; --kind (objective, goal, strategy, indicator or action) limits the search to one. The message is in
-    Dutch when OGSM_LOCALE (or else LC_ALL, LC_MESSAGES or LANG) starts with "nl", and English otherwise.
+    through the API, and no delete request is sent. It prints a link per card and OGSM, so the user can
+    delete the card by hand in OGSM.online, and exits with code 3. With --canvas-id it links only to that
+    OGSM. Each kind has its own ids; --kind (objective, goal, strategy, indicator or action) limits the
+    search to one and makes it faster. The message is in Dutch when OGSM_LOCALE (or else LC_ALL,
+    LC_MESSAGES or LANG, skipping C and POSIX) starts with "nl", and English otherwise.
 
     --description-file and --content-file read the text from a file, or from stdin when PATH is "-".
     Descriptions and comments are HTML; an <img> with a base64 data URI as its src is stored as an
