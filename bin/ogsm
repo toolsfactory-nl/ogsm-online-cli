@@ -265,7 +265,7 @@ DELETE_EXIT_CODE = 3
 DELETABLE_KINDS = {
   "objective" => {path: "objectives", nl: "ambitie"},
   "goal" => {path: "goals", nl: "doelstelling"},
-  "strategy" => {path: "strategies", nl: "strategie"},
+  "strategy" => {path: "strategies", nl: "strategische keuze"},
   "indicator" => {path: "indicators", nl: "indicator"},
   "action" => {path: "actions", nl: "actie"}
 }.freeze
