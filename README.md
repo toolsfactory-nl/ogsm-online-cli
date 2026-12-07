@@ -58,6 +58,7 @@ ogsm comments ACTION_ID
 ogsm comment-create ACTION_ID (--content CONTENT | --content-file PATH)
 ogsm comment-update ACTION_ID COMMENT_ID (--content CONTENT | --content-file PATH)
 ogsm comment-delete ACTION_ID COMMENT_ID
+ogsm delete ID [ID...] [--canvas-id ID] [--kind KIND]
 ogsm objective-create --canvas-id ID --title TITLE [card options]
 ogsm objective-update OBJECTIVE_ID [--title TITLE] [card options]
 ogsm goal-create --canvas-id ID --title TITLE [--parent-id GOAL_ID] [card options] [measure options]
@@ -85,6 +86,40 @@ fields; they do not move a card to another parent.
 
 `comment-delete` only removes your own comments; it prints
 `{"deleted": COMMENT_ID}`.
+
+## Deleting cards
+
+Cards (objectives, goals, strategies, indicators and actions) cannot be
+deleted through the API or the connectors. `ogsm delete ID [ID...]` deletes
+nothing and sends no delete request: it only reads. It looks the cards up and
+prints, for each card, a link to it in OGSM.online, where you delete it
+yourself (it then goes to *Deleted items*). It exits with code 3, so scripts
+and agents notice.
+
+```bash
+ogsm delete 1201 1202 --canvas-id 1 --kind goal
+```
+
+```json
+{"deleted":[],
+ "not_deleted":[{"id":1201,"kind":"goal","title":"Increase customer satisfaction",
+                 "canvas":{"id":1,"name":"Company"},
+                 "url":"https://tenant.ogsm.online/ogsm/relations/RELATION_ID"}],
+ "not_found":[1202],
+ "message":"I did not delete these items: ..."}
+```
+
+With `--canvas-id` it links only to that OGSM. Without it, a card on several
+OGSMs gets one link per OGSM, with the OGSM's name. Each kind has its own ids,
+so the same number can be an objective and an action. `--kind` (`objective`,
+`goal`, `strategy`, `indicator` or `action`) limits the search to one kind and
+makes it faster; without it every OGSM is searched and every match is listed.
+Ids that are not found (on that OGSM) are listed under `not_found`. An OGSM
+whose cards cannot be read is skipped with a warning on stderr.
+
+The `message` is ready to show to the user: in Dutch when `OGSM_LOCALE` (or
+else `LC_ALL`, `LC_MESSAGES` or `LANG`, skipping `C` and `POSIX`) starts with
+`nl`, in English otherwise.
 
 `--list` takes a status id, a status name or a base list key (`backlog`,
 `todo`, `doing`, `done`); `ogsm statuses` shows the statuses your tenant uses.

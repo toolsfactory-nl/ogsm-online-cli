@@ -256,6 +256,141 @@ def card_body(opts)
   body
 end
 
+# --- Delete requests --------------------------------------------------------
+
+# Cards are never deleted through the API. `ogsm delete` only sends GET requests:
+# it looks the cards up and reports a link per card so the user can delete it by
+# hand in OGSM.online.
+DELETE_EXIT_CODE = 3
+
+DELETABLE_KINDS = {
+  "objective" => {path: "objectives", nl: "ambitie"},
+  "goal" => {path: "goals", nl: "doelstelling"},
+  "strategy" => {path: "strategies", nl: "strategische keuze"},
+  "indicator" => {path: "indicators", nl: "indicator"},
+  "action" => {path: "actions", nl: "actie"}
+}.freeze
+
+DELETE_MESSAGES = {
+  "nl" => {
+    intro: "Ik heb deze onderdelen niet verwijderd: verwijderen kan niet via de koppeling. " \
+      "Verwijder ze zelf in OGSM.online via de link (ze komen dan in Verwijderde items):",
+    not_found: "Deze onderdelen heb ik niet gevonden",
+    on_canvas: "op OGSM %s"
+  },
+  "en" => {
+    intro: "I did not delete these items: deleting isn't possible through the connector. " \
+      "Delete them yourself in OGSM.online using the links (they'll go to Deleted items):",
+    not_found: "I could not find these items",
+    on_canvas: "on OGSM %s"
+  }
+}.freeze
+
+# The v3 API does not tell the tenant's locale, so OGSM_LOCALE wins and the system locale is the fallback.
+# The C and POSIX locales that agents often run under say nothing about the language, so they are skipped.
+def message_locale
+  value = [ENV["OGSM_LOCALE"], ENV["LC_ALL"], ENV["LC_MESSAGES"], ENV["LANG"]].find do |v|
+    v && !v.empty? && !v.match?(/\A(C|POSIX)([.@]|\z)/)
+  end
+  value.to_s.downcase.start_with?("nl") ? "nl" : "en"
+end
+
+def relation_url(relation_id)
+  "#{URI_OBJECT}/ogsm/relations/#{relation_id}"
+end
+
+def canvas_name(canvas)
+  canvas["name"] || canvas["title"]
+end
+
+# There are no show endpoints, so the cards are found in the index of each kind,
+# canvas by canvas. Each kind has its own ids, so without --kind one id can match
+# cards of several kinds, and every canvas is searched so that all are reported.
+# With --kind, a card's relations[] list every canvas it is on, so the search stops
+# after the first canvas where all ids have turned up.
+def find_cards(ids, canvas_ids, kinds)
+  found = {}
+  canvas_ids.each do |canvas_id|
+    kinds.each do |kind|
+      index_records("#{DELETABLE_KINDS.fetch(kind)[:path]}.json?canvas_id=#{canvas_id}").each do |card|
+        next unless ids.include?(card["id"].to_s)
+        found[[kind, card["id"].to_s]] ||= {card: card, canvas_id: canvas_id}
+      end
+    end
+    break if kinds.size == 1 && ids.all? { |id| found.key?([kinds.first, id]) }
+  end
+  found
+end
+
+# Like get_all, but an index that fails (a canvas the token cannot read, for example)
+# is skipped with a warning, so the cards found elsewhere are still reported.
+def index_records(path)
+  separator = path.include?("?") ? "&" : "?"
+  records = []
+  page = 1
+  while page
+    res = get("#{path}#{separator}page=#{page}")
+    unless res.is_a?(Net::HTTPSuccess)
+      warn "Skipped #{path}: error #{res.code}"
+      return records
+    end
+    body = JSON.parse(res.body)
+    records.concat(Array(body["data"]))
+    page = body.dig("meta", "next_page")
+  end
+  records
+rescue JSON::ParserError
+  warn "Skipped #{path}: the answer is not JSON"
+  records
+end
+
+def delete_request(ids, canvas_id, kinds)
+  canvases = get_all("ogsm_canvases.json")
+  names = canvases.to_h { |c| [c["id"].to_s, canvas_name(c)] }
+  canvas_ids = canvas_id ? [canvas_id] : canvases.map { |c| c["id"].to_s }
+
+  found = find_cards(ids, canvas_ids, kinds)
+  locale = message_locale
+  texts = DELETE_MESSAGES.fetch(locale)
+
+  not_deleted = []
+  lines = []
+
+  # Report in the order the ids were given.
+  matches = ids.flat_map { |id| found.select { |(_, found_id), _| found_id == id }.to_a }
+  matches.each do |(kind, id), match|
+    card = match[:card]
+    relations = Array(card["relations"])
+    relations = relations.select { |r| r["ogsm_canvas_id"].to_s == canvas_id } if canvas_id
+    # Without a matching relation there is no link, but the card is still reported.
+    relations = [{"ogsm_canvas_id" => match[:canvas_id].to_i}] if relations.empty?
+    kind_label = (locale == "nl") ? DELETABLE_KINDS.fetch(kind)[:nl] : kind
+
+    relations.each do |relation|
+      canvas = {id: relation["ogsm_canvas_id"], name: names[relation["ogsm_canvas_id"].to_s]}
+      url = relation["id"] && relation_url(relation["id"])
+      not_deleted << {id: id.to_i, kind: kind, title: card["title"], canvas: canvas, url: url}
+      where = (canvas_id || canvas[:name].nil?) ? "" : " #{format(texts[:on_canvas], canvas[:name])}"
+      lines << "- #{card["title"]} (#{kind_label})#{where}#{url ? ": #{url}" : ""}"
+    end
+  end
+
+  missing = ids.reject { |id| found.keys.any? { |(_, found_id)| found_id == id } }
+
+  parts = []
+  parts << ([texts[:intro]] + lines).join("\n") unless lines.empty?
+  unless missing.empty?
+    scope = canvas_id ? " #{format(texts[:on_canvas], names[canvas_id] || canvas_id)}" : ""
+    parts << "#{texts[:not_found]}#{scope}: #{missing.join(", ")}"
+  end
+
+  # Nothing is ever deleted: no DELETE request is sent.
+  result = {deleted: [], not_deleted: not_deleted}
+  result[:not_found] = missing.map(&:to_i) unless missing.empty?
+  result[:message] = parts.join("\n\n")
+  result
+end
+
 # --- Commands -------------------------------------------------------------
 
 command = ARGV.shift
@@ -398,6 +533,31 @@ when "comment-update"
   comment = ok!(patch("actions/#{action_id}/comments/#{comment_id}.json", {comment: {content: opts[:content]}}))
   puts JSON.generate(comment)
 
+when "delete"
+  usage = "Usage: ogsm delete ID [ID...] [--canvas-id ID] [--kind #{DELETABLE_KINDS.keys.join("|")}]"
+  canvas_id = nil
+  kinds = DELETABLE_KINDS.keys
+  begin
+    OptionParser.new do |o|
+      o.on("--canvas-id ID") { |v| canvas_id = v }
+      o.on("--kind KIND", DELETABLE_KINDS.keys) { |v| kinds = [v] }
+    end.parse!(ARGV)
+  rescue OptionParser::ParseError => e
+    abort "#{e.message}\n#{usage}"
+  end
+
+  abort usage if ARGV.empty?
+  bad = ARGV.reject { |id| id.match?(/\A\d+\z/) }
+  abort "Not a card id: #{bad.join(", ")}" unless bad.empty?
+  abort "Not a canvas id: #{canvas_id}" if canvas_id && !canvas_id.match?(/\A\d+\z/)
+  ids = ARGV.map { |id| id.to_i.to_s }.uniq
+  canvas_id = canvas_id&.to_i&.to_s
+
+  result = delete_request(ids, canvas_id, kinds)
+  puts JSON.generate(result)
+  # Every id ends up in not_deleted or not_found, so this always exits 3, which scripts and agents notice.
+  exit DELETE_EXIT_CODE
+
 when "comment-delete"
   action_id = ARGV.shift or abort "Usage: ogsm comment-delete ACTION_ID COMMENT_ID"
   comment_id = ARGV.shift or abort "Usage: ogsm comment-delete ACTION_ID COMMENT_ID"
@@ -429,6 +589,7 @@ else
       comment-create ACTION_ID (--content CONTENT | --content-file PATH)
       comment-update ACTION_ID COMMENT_ID (--content CONTENT | --content-file PATH)
       comment-delete ACTION_ID COMMENT_ID
+      delete ID [ID...] [--canvas-id ID] [--kind KIND]
       objective-create --canvas-id ID --title TITLE [card options]
       objective-update OBJECTIVE_ID [--title TITLE] [card options]
       goal-create --canvas-id ID --title TITLE [--parent-id GOAL_ID] [card options] [measure options]
@@ -450,6 +611,13 @@ else
     median, none, sum_per_quarter, average_per_quarter, sum_per_year or average_per_year; --chart-type is
     one of individual, quarter_average, quarter_sum, year_average or year_sum. A card cannot be moved to
     another parent through update.
+
+    delete never deletes a card (objective, goal, strategy, indicator or action): cards cannot be deleted
+    through the API, and no delete request is sent. It prints a link per card and OGSM, so the user can
+    delete the card by hand in OGSM.online, and exits with code 3. With --canvas-id it links only to that
+    OGSM. Each kind has its own ids; --kind (objective, goal, strategy, indicator or action) limits the
+    search to one and makes it faster. The message is in Dutch when OGSM_LOCALE (or else LC_ALL,
+    LC_MESSAGES or LANG, skipping C and POSIX) starts with "nl", and English otherwise.
 
     --description-file and --content-file read the text from a file, or from stdin when PATH is "-".
     Descriptions and comments are HTML; an <img> with a base64 data URI as its src is stored as an
