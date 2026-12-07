@@ -91,7 +91,7 @@ fields; they do not move a card to another parent.
 
 Cards (objectives, goals, strategies, indicators and actions) cannot be
 deleted through the API or the connectors. `ogsm delete ID [ID...]` deletes
-nothing: it looks the cards up and prints, for each card, a link to it in
+nothing and sends no delete request: it only reads, looks the cards up and prints, for each card, a link to it in
 OGSM.online, where you delete it yourself (it then goes to *Deleted items*).
 It exits with code 3, so scripts and agents notice.
 
@@ -115,9 +115,7 @@ ids, so the same number can be an objective and an action; `--kind`
 to one kind, and without it every match is listed. Ids that are not found
 (on that OGSM) are listed under `not_found`. The `message` is ready to show
 to the user: in Dutch when `OGSM_LOCALE` (or else `LC_ALL`, `LC_MESSAGES` or
-`LANG`) starts with `nl`, in English otherwise. When the API itself refuses
-the delete with a message, that message and its links are added too, under
-`server_messages`.
+`LANG`) starts with `nl`, in English otherwise.
 
 `--list` takes a status id, a status name or a base list key (`backlog`,
 `todo`, `doing`, `done`); `ogsm statuses` shows the statuses your tenant uses.

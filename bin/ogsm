@@ -258,8 +258,9 @@ end
 
 # --- Delete requests --------------------------------------------------------
 
-# Cards are never deleted through the API. `ogsm delete` looks the cards up and
-# reports a link per card so the user can delete it by hand in OGSM.online.
+# Cards are never deleted through the API. `ogsm delete` only sends GET requests:
+# it looks the cards up and reports a link per card so the user can delete it by
+# hand in OGSM.online.
 DELETE_EXIT_CODE = 3
 
 DELETABLE_KINDS = {
@@ -317,32 +318,6 @@ def find_cards(ids, canvas_ids, kinds)
   found
 end
 
-# Today the API has no DELETE route for cards and answers an HTML 404; once it
-# has one it always answers 405 delete_not_supported, for every token. This goes
-# around request() so an auth error cannot abort the command before it prints the links.
-def server_refusal(kind, id)
-  res = http_request(Net::HTTP::Delete, "#{DELETABLE_KINDS.fetch(kind)[:path]}/#{id}.json")
-  body = (begin
-    JSON.parse(res.body.to_s)
-  rescue JSON::ParserError
-    nil
-  end)
-  return {status: :refused, body: body} if res.code.to_i == 405 && body.is_a?(Hash) && body["error"] == "delete_not_supported"
-  return {status: :deleted} if res.is_a?(Net::HTTPSuccess)
-  {status: :unknown}
-rescue StandardError
-  {status: :unknown}
-end
-
-def link_lines(links)
-  Array(links).filter_map do |link|
-    next "- #{link}" if link.is_a?(String)
-    next unless link.is_a?(Hash) && link["url"]
-    label = link["canvas_name"] || link["canvas"]&.then { |c| c.is_a?(Hash) ? canvas_name(c) : c } || link["title"]
-    label ? "- #{label}: #{link["url"]}" : "- #{link["url"]}"
-  end
-end
-
 def delete_request(ids, canvas_id, kinds)
   canvases = get_all("ogsm_canvases.json")
   names = canvases.to_h { |c| [c["id"].to_s, canvas_name(c)] }
@@ -352,9 +327,7 @@ def delete_request(ids, canvas_id, kinds)
   locale = message_locale
   texts = DELETE_MESSAGES.fetch(locale)
 
-  deleted = []
   not_deleted = []
-  server_messages = []
   lines = []
 
   # Report in the order the ids were given.
@@ -366,20 +339,6 @@ def delete_request(ids, canvas_id, kinds)
     # Without a matching relation there is no link, but the card is still reported.
     relations = [{"ogsm_canvas_id" => match[:canvas_id].to_i}] if relations.empty?
     kind_label = (locale == "nl") ? DELETABLE_KINDS.fetch(kind)[:nl] : kind
-
-    refusal = server_refusal(kind, id)
-    if refusal[:status] == :deleted
-      deleted << {id: id.to_i, kind: kind, title: card["title"]}
-      next
-    end
-    if refusal[:status] == :refused
-      body = refusal[:body]
-      server_messages << {
-        id: body["id"] || id.to_i, title: body["title"],
-        message: body["message_#{locale}"] || body["message_en"] || body["message_nl"],
-        links: body["links"]
-      }
-    end
 
     relations.each do |relation|
       canvas = {id: relation["ogsm_canvas_id"], name: names[relation["ogsm_canvas_id"].to_s]}
@@ -394,17 +353,14 @@ def delete_request(ids, canvas_id, kinds)
 
   parts = []
   parts << ([texts[:intro]] + lines).join("\n") unless lines.empty?
-  server_messages.each do |server|
-    parts << ([server[:message]].compact + link_lines(server[:links])).join("\n")
-  end
   unless missing.empty?
     scope = canvas_id ? " #{format(texts[:on_canvas], names[canvas_id] || canvas_id)}" : ""
     parts << "#{texts[:not_found]}#{scope}: #{missing.join(", ")}"
   end
 
-  result = {deleted: deleted, not_deleted: not_deleted, message: parts.join("\n\n")}
+  # Nothing is ever deleted: no DELETE request is sent.
+  result = {deleted: [], not_deleted: not_deleted, message: parts.join("\n\n")}
   result[:not_found] = missing.map(&:to_i) unless missing.empty?
-  result[:server_messages] = server_messages unless server_messages.empty?
   result
 end
 
@@ -572,8 +528,8 @@ when "delete"
 
   result = delete_request(ids, canvas_id, kinds)
   puts JSON.generate(result)
-  # Exit 3 whenever something was not deleted, so scripts and agents notice.
-  exit((result[:not_deleted].empty? && !result[:not_found]) ? 0 : DELETE_EXIT_CODE)
+  # Every id ends up in not_deleted or not_found, so this always exits 3, which scripts and agents notice.
+  exit DELETE_EXIT_CODE
 
 when "comment-delete"
   action_id = ARGV.shift or abort "Usage: ogsm comment-delete ACTION_ID COMMENT_ID"
@@ -630,7 +586,7 @@ else
     another parent through update.
 
     delete never deletes a card (objective, goal, strategy, indicator or action): cards cannot be deleted
-    through the API. It prints a link per card and OGSM, so the user can delete the card by hand in
+    through the API, and no delete request is sent. It prints a link per card and OGSM, so the user can delete the card by hand in
     OGSM.online, and exits with code 3. With --canvas-id it links only to that OGSM. Each kind has its own
     ids; --kind (objective, goal, strategy, indicator or action) limits the search to one. The message is in
     Dutch when OGSM_LOCALE (or else LC_ALL, LC_MESSAGES or LANG) starts with "nl", and English otherwise.
